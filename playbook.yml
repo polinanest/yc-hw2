@@ -1,0 +1,232 @@
+---
+- name: Wait for virtual machines
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 180
+
+- name: Deploy ClickHouse
+  hosts: clickhouse
+  become: true
+  vars:
+    db_password: "{{ lookup('env', 'CLICKHOUSE_PASSWORD') }}"
+
+  tasks:
+    - name: Check password
+      ansible.builtin.assert:
+        that:
+          - db_password | length > 0
+      no_log: true
+
+    - name: Install Docker
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Start Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create database directory
+      ansible.builtin.file:
+        path: /opt/logbroker-clickhouse
+        state: directory
+        mode: '0755'
+
+    - name: Check ClickHouse container
+      ansible.builtin.command:
+        cmd: docker inspect clickhouse-server
+      register: container
+      failed_when: false
+      changed_when: false
+      no_log: true
+
+    - name: Create ClickHouse container
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - -d
+          - --name
+          - clickhouse-server
+          - --restart
+          - unless-stopped
+          - --ulimit
+          - nofile=262144:262144
+          - -p
+          - "8123:8123"
+          - -v
+          - /opt/logbroker-clickhouse:/var/lib/clickhouse
+          - -e
+          - CLICKHOUSE_USER=logbroker
+          - -e
+          - "CLICKHOUSE_PASSWORD={{ db_password }}"
+          - -e
+          - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
+          - clickhouse/clickhouse-server:25.8
+      when: container.rc != 0
+      no_log: true
+
+    - name: Start existing container
+      ansible.builtin.command:
+        cmd: docker start clickhouse-server
+      when: container.rc == 0
+      changed_when: false
+
+    - name: Wait for ClickHouse
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - clickhouse-server
+          - clickhouse-client
+          - --user
+          - logbroker
+          - --password
+          - "{{ db_password }}"
+          - --query
+          - SELECT 1
+      register: database_ready
+      retries: 30
+      delay: 5
+      until: database_ready.rc == 0
+      changed_when: false
+      no_log: true
+
+    - name: Create logs table
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - clickhouse-server
+          - clickhouse-client
+          - --user
+          - logbroker
+          - --password
+          - "{{ db_password }}"
+          - --query
+          - >
+            CREATE TABLE IF NOT EXISTS default.kek
+            (a Int32, b String, backend String)
+            ENGINE = MergeTree()
+            ORDER BY a
+      no_log: true
+
+- name: Deploy Logbroker
+  hosts: backends
+  become: true
+  vars:
+    db_password: "{{ lookup('env', 'CLICKHOUSE_PASSWORD') }}"
+    db_ip: "{{ hostvars[groups['clickhouse'][0]].ansible_host }}"
+
+  tasks:
+    - name: Create service user
+      ansible.builtin.user:
+        name: logbroker
+        system: true
+        create_home: false
+
+    - name: Install application
+      ansible.builtin.copy:
+        src: logbroker.py
+        dest: /usr/local/bin/logbroker.py
+        mode: '0644'
+      notify: Restart Logbroker
+
+    - name: Configure database connection
+      ansible.builtin.copy:
+        dest: /etc/logbroker.env
+        mode: '0600'
+        content: |
+          CLICKHOUSE_URL=http://{{ db_ip }}:8123
+          CLICKHOUSE_USER=logbroker
+          CLICKHOUSE_PASSWORD={{ db_password }}
+      no_log: true
+      notify: Restart Logbroker
+
+    - name: Create systemd service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/logbroker.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Logbroker
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=logbroker
+          EnvironmentFile=/etc/logbroker.env
+          StateDirectory=logbroker
+          ExecStart=/usr/bin/python3 -u /usr/local/bin/logbroker.py
+          Restart=always
+          RestartSec=2
+          TimeoutStopSec=30
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart Logbroker
+
+    - name: Enable Logbroker
+      ansible.builtin.systemd_service:
+        name: logbroker
+        daemon_reload: true
+        state: started
+        enabled: true
+
+    - name: Apply pending service changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check Logbroker health
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8000/healthcheck
+        status_code: 200
+      register: health
+      retries: 10
+      delay: 2
+      until: health.status == 200
+
+  handlers:
+    - name: Restart Logbroker
+      ansible.builtin.systemd_service:
+        name: logbroker
+        daemon_reload: true
+        state: restarted
+
+- name: Deploy NGINX
+  hosts: nginx
+  become: true
+
+  tasks:
+    - name: Install NGINX
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Configure NGINX
+      ansible.builtin.template:
+        src: nginx.conf.j2
+        dest: /etc/nginx/nginx.conf
+        mode: '0644'
+        validate: /usr/sbin/nginx -t -c %s
+      notify: Reload NGINX
+
+    - name: Enable NGINX
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Reload NGINX
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: reloaded
